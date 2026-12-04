@@ -1,0 +1,18 @@
+/// Streaming Poly1305 state. A one-time key must be unique for each message.
+#[derive(Copy)]
+pub struct Mac {
+    r: [u64; 5],
+    h: [u64; 5],
+    pad: [u8; 16],
+    tail: [u8; 16],
+    buffered: usize,
+}
+
+/// Clamp the multiplier and start an empty message.
+pub fn new(key: &[u8; 32]) -> Mac;
+
+/// Append the initialized input prefix. Out-of-range lengths leave the state untouched.
+pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool;
+
+/// Compute the tag with the unpadded Poly1305 final-block rule.
+pub fn finish(state: &Mac) -> [u8; 16];
