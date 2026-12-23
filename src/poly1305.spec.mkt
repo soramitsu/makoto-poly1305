@@ -8,11 +8,335 @@ pub struct Mac {
     buffered: usize,
 }
 
+// Every limb is below the bound.
+pub spec fn small(limbs: [u64; 5], bound: int) -> bool {
+    limbs[0] < bound && limbs[1] < bound && limbs[2] < bound && limbs[3] < bound && limbs[4] < bound
+}
+
+/// The states that `new` and `update` produce. A multiplier limb holds 26 bits,
+/// an accumulator limb may hold one more, and a full tail is absorbed at once.
+pub spec fn well_formed(state: Mac) -> bool {
+    small(state.r, 67108864) && small(state.h, 134217728) && state.buffered < 16
+}
+
+spec fn little(data: Seq<u8>, at: int) -> u64
+    requires 0 <= at && at + 4 <= data.len()
+{
+    (data[at] as u64)
+        | ((data[at + 1] as u64) << 8)
+        | ((data[at + 2] as u64) << 16)
+        | ((data[at + 3] as u64) << 24)
+}
+
+// A 128-bit little-endian block in radix 2^26.
+spec fn block_limbs(data: Seq<u8>, at: int) -> [u64; 5]
+    requires 0 <= at && at + 16 <= data.len()
+{
+    [
+        little(data, at) & 67108863,
+        (little(data, at + 3) >> 2) & 67108863,
+        (little(data, at + 6) >> 4) & 67108863,
+        (little(data, at + 9) >> 6) & 67108863,
+        little(data, at + 12) >> 8,
+    ]
+}
+
+// The first n bytes from the start, followed by zeros.
+spec fn copied(data: Seq<u8>, start: int, n: int) -> [u8; 16]
+    requires 0 <= start && 0 <= n <= 16 && start + n <= data.len()
+    decreases n
+{
+    if n == 0 { [0u8; 16] } else { copied(data, start, n - 1).update(n - 1, data[start + n - 1]) }
+}
+
+// The clamp of RFC 8439 section 2.5.
+spec fn clamped(k: [u8; 16]) -> [u8; 16] {
+    let a = k.update(3, k[3] & 15);
+    let b = a.update(7, a[7] & 15);
+    let c = b.update(11, b[11] & 15);
+    let d = c.update(15, c[15] & 15);
+    let e = d.update(4, d[4] & 252);
+    let f = e.update(8, e[8] & 252);
+    f.update(12, f[12] & 252)
+}
+
+// A full block has its 2^128 bit set. The last partial block carries its own.
+spec fn marked(m: [u64; 5], full: bool) -> [u64; 5] {
+    [m[0], m[1], m[2], m[3], if full { m[4] +% 16777216 } else { m[4] }]
+}
+
+spec fn added(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    [a[0] +% b[0], a[1] +% b[1], a[2] +% b[2], a[3] +% b[3], a[4] +% b[4]]
+}
+
+spec fn dot(a: [u64; 5], b: [u64; 5]) -> u64 {
+    a[0] *% b[0] +% a[1] *% b[1] +% a[2] *% b[2] +% a[3] *% b[3] +% a[4] *% b[4]
+}
+
+// The limbs of a product before any carry. 2^130 equals 5 modulo p, so each
+// term whose limb indices sum past four returns with factor five.
+spec fn products(m: [u64; 5], r: [u64; 5]) -> [u64; 5] {
+    let w1 = r[1] *% 5;
+    let w2 = r[2] *% 5;
+    let w3 = r[3] *% 5;
+    let w4 = r[4] *% 5;
+    [
+        dot(m, [r[0], w4, w3, w2, w1]),
+        dot(m, [r[1], r[0], w4, w3, w2]),
+        dot(m, [r[2], r[1], r[0], w4, w3]),
+        dot(m, [r[3], r[2], r[1], r[0], w4]),
+        dot(m, [r[4], r[3], r[2], r[1], r[0]]),
+    ]
+}
+
+// One full carry pass. The excess above 2^130 returns to limb zero five times.
+spec fn folded(h: [u64; 5]) -> [u64; 5] {
+    let c1 = h[1] +% (h[0] >> 26);
+    let c2 = h[2] +% (c1 >> 26);
+    let c3 = h[3] +% (c2 >> 26);
+    let c4 = h[4] +% (c3 >> 26);
+    [
+        (h[0] & 67108863) +% (c4 >> 26) *% 5,
+        c1 & 67108863,
+        c2 & 67108863,
+        c3 & 67108863,
+        c4 & 67108863,
+    ]
+}
+
+// (h + block) * r modulo 2^130 - 5, partly reduced.
+spec fn multiplied(h: [u64; 5], r: [u64; 5], block: [u64; 5]) -> [u64; 5] {
+    let d = folded(products(added(block, h), r));
+    [d[0] & 67108863, d[1] +% (d[0] >> 26), d[2], d[3], d[4]]
+}
+
+// The accumulator after n whole blocks.
+spec fn blocks(h: [u64; 5], r: [u64; 5], data: Seq<u8>, at: int, n: int) -> [u64; 5]
+    requires 0 <= at && 0 <= n && at + 16 * n <= data.len()
+    decreases n
+{
+    if n == 0 {
+        h
+    } else {
+        multiplied(
+            blocks(h, r, data, at, n - 1),
+            r,
+            marked(block_limbs(data, at + 16 * (n - 1)), true),
+        )
+    }
+}
+
+// The tail after n more input bytes.
+spec fn filled(tail: [u8; 16], at: int, data: Seq<u8>, from: int, n: int) -> [u8; 16]
+    requires 0 <= at && 0 <= from && 0 <= n && at + n <= 16 && from + n <= data.len()
+    decreases n
+{
+    if n == 0 {
+        tail
+    } else {
+        filled(tail, at, data, from, n - 1).update(at + n - 1, data[from + n - 1])
+    }
+}
+
+spec fn stashed(state: Mac, data: Seq<u8>, from: int, n: int) -> Mac
+    requires 0 <= from && 0 <= n && state.buffered + n <= 16 && from + n <= data.len()
+{
+    Mac {
+        r: state.r,
+        h: state.h,
+        pad: state.pad,
+        tail: filled(state.tail, state.buffered as int, data, from, n),
+        buffered: (state.buffered + n) as usize,
+    }
+}
+
+spec fn flushed(state: Mac) -> Mac {
+    Mac {
+        r: state.r,
+        h: blocks(state.h, state.r, state.tail, 0, 1),
+        pad: state.pad,
+        tail: state.tail,
+        buffered: 0,
+    }
+}
+
+spec fn advanced(state: Mac, data: Seq<u8>, from: int, n: int) -> Mac
+    requires 0 <= from && 0 <= n && from + 16 * n <= data.len()
+{
+    Mac {
+        r: state.r,
+        h: blocks(state.h, state.r, data, from, n),
+        pad: state.pad,
+        tail: state.tail,
+        buffered: state.buffered,
+    }
+}
+
+// From an empty tail, absorb the whole blocks of data[from..used] straight from
+// the input and keep the rest.
+spec fn streams(before: Mac, data: Seq<u8>, from: int, used: int, after: Mac) -> bool
+    requires 0 <= from <= used && used <= data.len() && before.buffered == 0
+{
+    let n = (used - from) / 16;
+    after == stashed(advanced(before, data, from, n), data, from + 16 * n, (used - from) % 16)
+}
+
+/// `after` is the state once the first `used` bytes follow `before`. Bytes left
+/// from earlier calls are completed to a block first.
+pub spec fn appends(before: Mac, data: Seq<u8>, used: int, after: Mac) -> bool
+    requires 0 <= used <= data.len() && before.buffered < 16
+{
+    if before.buffered == 0 {
+        streams(before, data, 0, used, after)
+    } else if before.buffered + used < 16 {
+        after == stashed(before, data, 0, used)
+    } else {
+        let head = 16 - before.buffered;
+        streams(flushed(stashed(before, data, 0, head)), data, head, used, after)
+    }
+}
+
+// The accumulator after a final partial block, which ends in a one byte.
+spec fn closed(state: Mac) -> [u64; 5]
+    requires state.buffered < 16
+{
+    if state.buffered == 0 {
+        state.h
+    } else {
+        let block = copied(state.tail, 0, state.buffered as int).update(state.buffered as int, 1u8);
+        multiplied(state.h, state.r, marked(block_limbs(block, 0), false))
+    }
+}
+
+spec fn normalized(h: [u64; 5], n: int) -> [u64; 5]
+    requires 0 <= n
+    decreases n
+{
+    if n == 0 { h } else { folded(normalized(h, n - 1)) }
+}
+
+// Adding five carries out of bit 129 exactly when the value is at least p.
+// That carry selects the difference by a mask.
+spec fn reduced(h: [u64; 5]) -> [u64; 5] {
+    let n0 = h[0] +% 5;
+    let n1 = h[1] +% (n0 >> 26);
+    let n2 = h[2] +% (n1 >> 26);
+    let n3 = h[3] +% (n2 >> 26);
+    let n4 = h[4] +% (n3 >> 26);
+    let mask = 0u64 -% (n4 >> 26);
+    [
+        h[0] ^ ((h[0] ^ (n0 & 67108863)) & mask),
+        h[1] ^ ((h[1] ^ (n1 & 67108863)) & mask),
+        h[2] ^ ((h[2] ^ (n2 & 67108863)) & mask),
+        h[3] ^ ((h[3] ^ (n3 & 67108863)) & mask),
+        h[4] ^ ((h[4] ^ (n4 & 67108863)) & mask),
+    ]
+}
+
+// Byte i of the 128 low bits.
+spec fn byte_of(h: [u64; 5], i: int) -> u64
+    requires 0 <= i < 16
+{
+    let limb = i * 8 / 26;
+    let shift = (i * 8 % 26) as u32;
+    if shift > 18 {
+        ((h[limb] >> shift) | (h[limb + 1] <<% (26u32 -% shift))) & 255
+    } else {
+        (h[limb] >> shift) & 255
+    }
+}
+
+// The carry into byte n when the pad is added modulo 2^128.
+spec fn tag_carry(h: [u64; 5], pad: [u8; 16], n: int) -> u64
+    requires 0 <= n <= 16
+    decreases n
+{
+    if n == 0 {
+        0u64
+    } else {
+        (byte_of(h, n - 1) +% pad[n - 1] as u64 +% tag_carry(h, pad, n - 1)) >> 8
+    }
+}
+
+spec fn tag_bytes(h: [u64; 5], pad: [u8; 16], n: int) -> [u8; 16]
+    requires 0 <= n <= 16
+    decreases n
+{
+    if n == 0 {
+        [0u8; 16]
+    } else {
+        let sum = byte_of(h, n - 1) +% pad[n - 1] as u64 +% tag_carry(h, pad, n - 1);
+        tag_bytes(h, pad, n - 1).update(n - 1, (sum & 255) as u8)
+    }
+}
+
 /// Clamp the multiplier and start an empty message.
-pub fn new(key: &[u8; 32]) -> Mac;
+pub fn new(key: &[u8; 32]) -> Mac
+    ensures well_formed(result)
+    ensures result.r == block_limbs(clamped(copied(key, 0, 16)), 0)
+    ensures result.h == [0u64; 5]
+    ensures result.pad == copied(key, 16, 16)
+    ensures result.tail == [0u8; 16] && result.buffered == 0;
 
 /// Append the initialized input prefix. Out-of-range lengths leave the state untouched.
-pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool;
+pub fn update(state: &mut Mac, data: &[u8], used: usize) -> bool
+    requires well_formed(state)
+    ensures well_formed(state)
+    ensures result == (used <= data.len())
+    ensures !result ==> state == old(state)
+    ensures result ==> appends(old(state), data, used as int, state);
 
 /// Compute the tag with the unpadded Poly1305 final-block rule.
-pub fn finish(state: &Mac) -> [u8; 16];
+pub fn finish(state: &Mac) -> [u8; 16]
+    requires well_formed(state)
+    ensures result == tag_bytes(reduced(normalized(closed(state), 3)), state.pad, 16);
+
+// RFC 8439 section 2.5.2, with the message in two parts.
+const KEY: [u8; 32] = [
+    0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33,
+    0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
+    0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+    0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+];
+const PAD: [u8; 16] = [
+    0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd,
+    0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+];
+const TAG: [u8; 16] = [
+    0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6,
+    0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27, 0xa9,
+];
+const EMPTY: Mac = Mac {
+    r: [12506757, 55923970, 4702262, 16791881, 526037],
+    h: [0, 0, 0, 0, 0],
+    pad: PAD,
+    tail: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    buffered: 0,
+};
+// After "Cryptographic Forum ", with "rum " waiting in the tail.
+const FORUM: Mac = Mac {
+    r: [12506757, 55923970, 4702262, 16791881, 526037],
+    h: [43811836, 58384953, 48829565, 34764178, 46697591],
+    pad: PAD,
+    tail: [114, 117, 109, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    buffered: 4,
+};
+// After "Research Group", with "up" waiting over the bytes of the last block.
+const GROUP: Mac = Mac {
+    r: [12506757, 55923970, 4702262, 16791881, 526037],
+    h: [4927710, 65878669, 66747596, 9355469, 47754671],
+    pad: PAD,
+    tail: [117, 112, 109, 32, 82, 101, 115, 101, 97, 114, 99, 104, 32, 71, 114, 111],
+    buffered: 2,
+};
+
+example new(KEY) == EMPTY;
+example new(KEY) != FORUM;
+example finish(EMPTY) == PAD;
+example update(EMPTY => FORUM, b"Cryptographic Forum ", 20) == true;
+example update(FORUM => FORUM, b"Research Group", 15) == false;
+example update(FORUM => FORUM, b"Research Group", 15) != true;
+example update(FORUM => FORUM, b"Research Group", 14) != true;
+example update(FORUM => GROUP, b"Research Group", 14) == true;
+example finish(GROUP) == TAG;
+example finish(GROUP) != PAD;
